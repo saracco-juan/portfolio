@@ -22,6 +22,44 @@ const Turntable3D = lazy(() => import('./Turntable3D'));
 const LinerPortrait3D = lazy(() => import('./LinerPortrait3D'));
 
 /* ------------------------------------------------------------------
+   Load order: the hero deck is held until its 3D scene is ready, so
+   anything not needed for the first view (the liner-notes scene, the
+   YouTube player) waits until the hero has settled instead of
+   competing with it for the network, the main thread and the GPU.
+------------------------------------------------------------------- */
+
+const HERO_SETTLE_MAX_MS = 2500;
+let heroSettled = false;
+const heroWaiters = new Set<() => void>();
+
+function settleHero() {
+    if (heroSettled) return;
+    heroSettled = true;
+    heroWaiters.forEach((run) => run());
+    heroWaiters.clear();
+}
+
+/** Runs `task` in idle time once the hero has settled. Returns a cancel function. */
+function afterHero(task: () => void) {
+    let cancelled = false;
+    const run = () => {
+        const go = () => !cancelled && task();
+        // Safari has no requestIdleCallback.
+        if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(go, { timeout: 1000 });
+        else window.setTimeout(go, 100);
+    };
+    if (heroSettled) run();
+    else heroWaiters.add(run);
+    // Never wait forever, e.g. if the hero scene fails silently.
+    const fallback = window.setTimeout(settleHero, HERO_SETTLE_MAX_MS);
+    return () => {
+        cancelled = true;
+        heroWaiters.delete(run);
+        window.clearTimeout(fallback);
+    };
+}
+
+/* ------------------------------------------------------------------
    Content
 ------------------------------------------------------------------- */
 
@@ -290,8 +328,11 @@ function useYouTubePlayer(setPlaying: (p: boolean) => void, setTitle: (t: string
     const playerRef = useRef<YTPlayer | null>(null);
     const readyRef = useRef(false);
     const pendingRef = useRef<{ action: 'play' } | { action: 'load'; song: Song } | null>(null);
+    // Starts loading the player; set by the effect below, no-op until then.
+    const startRef = useRef<() => void>(() => undefined);
 
     useEffect(() => {
+        let started = false;
         const create = () => {
             if (playerRef.current) return;
             playerRef.current = new window.YT.Player('yt-player', {
@@ -322,27 +363,42 @@ function useYouTubePlayer(setPlaying: (p: boolean) => void, setTitle: (t: string
             });
         };
 
-        if (window.YT?.Player) {
-            create();
-            return;
-        }
-        const previous = window.onYouTubeIframeAPIReady;
-        window.onYouTubeIframeAPIReady = () => {
-            previous?.();
-            create();
+        // The iframe API and player are heavy, so they load after the hero,
+        // or right away if the visitor asks for music before that.
+        const start = () => {
+            if (started) return;
+            started = true;
+            if (window.YT?.Player) {
+                create();
+                return;
+            }
+            const previous = window.onYouTubeIframeAPIReady;
+            window.onYouTubeIframeAPIReady = () => {
+                previous?.();
+                create();
+            };
+            if (!document.getElementById('yt-api')) {
+                const script = document.createElement('script');
+                script.id = 'yt-api';
+                script.src = 'https://www.youtube.com/iframe_api';
+                document.body.appendChild(script);
+            }
         };
-        if (!document.getElementById('yt-api')) {
-            const script = document.createElement('script');
-            script.id = 'yt-api';
-            script.src = 'https://www.youtube.com/iframe_api';
-            document.body.appendChild(script);
-        }
+        startRef.current = start;
+        const cancel = afterHero(start);
+        return () => {
+            cancel();
+            startRef.current = () => undefined;
+        };
     }, [setPlaying, setTitle]);
 
     return {
         play: () => {
             if (readyRef.current) playerRef.current?.playVideo();
-            else pendingRef.current = { action: 'play' };
+            else {
+                pendingRef.current = { action: 'play' };
+                startRef.current();
+            }
         },
         pause: () => {
             if (readyRef.current) playerRef.current?.pauseVideo();
@@ -354,7 +410,10 @@ function useYouTubePlayer(setPlaying: (p: boolean) => void, setTitle: (t: string
         },
         load: (song: Song) => {
             if (readyRef.current) playerRef.current?.loadVideoById({ videoId: song.videoId, startSeconds: song.start });
-            else pendingRef.current = { action: 'load', song };
+            else {
+                pendingRef.current = { action: 'load', song };
+                startRef.current();
+            }
         },
     };
 }
@@ -1108,12 +1167,18 @@ type TurntableProps = {
     active: boolean;
 };
 
+// Creating a WebGL context is costly, so probe once and release the probe right away.
+let webGLSupport: boolean | undefined;
 const supportsWebGL = () => {
+    if (webGLSupport !== undefined) return webGLSupport;
     try {
-        return !!document.createElement('canvas').getContext('webgl2');
+        const gl = document.createElement('canvas').getContext('webgl2');
+        gl?.getExtension('WEBGL_lose_context')?.loseContext();
+        webGLSupport = !!gl;
     } catch {
-        return false;
+        webGLSupport = false;
     }
+    return webGLSupport;
 };
 
 type RevealMode = 'pending' | '3d' | 'css' | '3d-late';
@@ -1125,16 +1190,17 @@ type RevealMode = 'pending' | '3d' | 'css' | '3d-late';
  * - css: no WebGL, or the scene is slow; the CSS version shows as a fallback.
  * - 3d-late: the scene arrived after the fallback; cross-fade over it.
  */
-function use3DReveal(timeoutMs: number) {
+// `started`: the scene has been mounted; the fallback timeout counts from then.
+function use3DReveal(timeoutMs: number, started = true) {
     const [use3D] = useState(supportsWebGL);
     const [ready, setReady] = useState(false);
     const [timedOut, setTimedOut] = useState(false);
 
     useEffect(() => {
-        if (!use3D) return;
+        if (!use3D || !started) return;
         const id = window.setTimeout(() => setTimedOut(true), timeoutMs);
         return () => window.clearTimeout(id);
-    }, [use3D, timeoutMs]);
+    }, [use3D, started, timeoutMs]);
 
     // The timeout is only consulted until the scene is ready.
     const [readyLate, setReadyLate] = useState(false);
@@ -1177,15 +1243,38 @@ const COVER_CLASS: Record<RevealMode, string> = {
     '3d-late': ' is-3d',
 };
 
+// The sleeve is below the fold: mount its scene after the hero, or as soon as it nears the viewport.
+function useMountAfterHero(ref: RefObject<HTMLElement | null>) {
+    const [mount, setMount] = useState(false);
+    useEffect(() => {
+        if (mount) return;
+        const cancel = afterHero(() => setMount(true));
+        const el = ref.current;
+        const observer = new IntersectionObserver(([entry]) => entry.isIntersecting && setMount(true), {
+            // Small margin: on phones the sleeve sits just below the fold, and a
+            // wide one would mount it during the hero load anyway.
+            rootMargin: '100px 0px',
+        });
+        if (el) observer.observe(el);
+        return () => {
+            cancel();
+            observer.disconnect();
+        };
+    }, [ref, mount]);
+    return mount;
+}
+
 const PortraitSleeve = ({ theme }: { theme: 'light' | 'dark' }) => {
-    const { use3D, mode, onReady } = use3DReveal(2500);
+    const sleeveRef = useRef<HTMLDivElement>(null);
+    const mount3D = useMountAfterHero(sleeveRef);
+    const { use3D, mode, onReady } = use3DReveal(2500, mount3D);
 
     return (
-        <div className="sleeve" data-reveal tabIndex={0} aria-label="Photo of Juan">
+        <div ref={sleeveRef} className="sleeve" data-reveal tabIndex={0} aria-label="Photo of Juan">
             <div className="sleeve__record" aria-hidden="true" />
             <div className={`sleeve__cover${COVER_CLASS[mode]}`}>
                 <img src={profileImage} alt="Line drawing of Juan Sebastián Saracco" />
-                {use3D && (
+                {use3D && mount3D && (
                     <Fallback>
                         <Suspense fallback={null}>
                             <LinerPortrait3D theme={theme} onReady={onReady} />
@@ -1206,6 +1295,11 @@ const DECK_CLASS: Record<RevealMode, string> = {
 
 const Turntable = ({ playing, hint, deckNo, recordRef, onToggle, active }: TurntableProps) => {
     const { use3D, mode, onReady } = use3DReveal(2000);
+
+    // Once the deck shows (3D or the CSS fallback), deferred work may start.
+    useEffect(() => {
+        if (mode !== 'pending') settleHero();
+    }, [mode]);
 
     return (
     <div className={`deck${DECK_CLASS[mode]}`}>
